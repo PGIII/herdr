@@ -709,19 +709,20 @@ impl App {
         &self,
         direction: NavDirection,
     ) -> Option<(usize, crate::layout::PaneId)> {
-        let ws_idx = self.state.active?;
-        let focused = self
-            .state
-            .view
-            .pane_infos
-            .iter()
-            .find(|pane| pane.is_focused)?;
-        let target =
-            crate::layout::find_in_direction(focused, direction, &self.state.view.pane_infos)?;
+        let (ws_idx, _, target) = self.directional_pane_move_from_view(direction)?;
         Some((ws_idx, target))
     }
 
     fn directional_pane_swap_from_view(
+        &self,
+        direction: NavDirection,
+    ) -> Option<(usize, crate::layout::PaneId, crate::layout::PaneId)> {
+        self.directional_pane_move_from_view(direction)
+    }
+
+    /// Resolve the pane a directional move lands on, from the rendered view
+    /// geometry plus the active tab's focus recency.
+    fn directional_pane_move_from_view(
         &self,
         direction: NavDirection,
     ) -> Option<(usize, crate::layout::PaneId, crate::layout::PaneId)> {
@@ -732,8 +733,19 @@ impl App {
             .pane_infos
             .iter()
             .find(|pane| pane.is_focused)?;
-        let target =
-            crate::layout::find_in_direction(focused, direction, &self.state.view.pane_infos)?;
+        let recency = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|ws| ws.active_tab())
+            .map(|tab| tab.layout.focus_recency())
+            .unwrap_or(&[]);
+        let target = crate::layout::find_in_direction(
+            focused,
+            direction,
+            &self.state.view.pane_infos,
+            recency,
+        )?;
         Some((ws_idx, focused.id, target))
     }
 

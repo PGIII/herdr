@@ -89,6 +89,11 @@ pub struct TileLayout {
     /// (`split_pane`, `close_pane`, unfocused `insert_pane_near`) so internal
     /// focus excursions never corrupt it.
     prev_focus: Option<PaneId>,
+    /// Panes ordered most recently focused first, never including `focus`.
+    /// Directional navigation uses it to return to the pane the user was last
+    /// on in a column or row. Kept separate from `prev_focus` because
+    /// `close_focused` consumes that one hop while this order survives closes.
+    focus_recency: Vec<PaneId>,
 }
 
 impl TileLayout {
@@ -101,6 +106,7 @@ impl TileLayout {
                 root: Node::Pane(root_id),
                 focus: root_id,
                 prev_focus: None,
+                focus_recency: Vec::new(),
             },
             root_id,
         )
@@ -110,8 +116,15 @@ impl TileLayout {
     fn set_focus(&mut self, id: PaneId) {
         if id != self.focus {
             self.prev_focus = Some(self.focus);
+            self.focus_recency.retain(|pane| *pane != id);
+            self.focus_recency.insert(0, self.focus);
             self.focus = id;
         }
+    }
+
+    /// Panes ordered most recently focused first, excluding the focused pane.
+    pub fn focus_recency(&self) -> &[PaneId] {
+        &self.focus_recency
     }
 
     pub fn focused(&self) -> PaneId {
@@ -224,6 +237,8 @@ impl TileLayout {
             self.root = new_root;
             self.focus = new_focus;
             self.prev_focus = None;
+            self.focus_recency
+                .retain(|pane| *pane != target && *pane != new_focus);
             true
         } else {
             false
@@ -248,6 +263,7 @@ impl TileLayout {
         if self.prev_focus == Some(id) {
             self.prev_focus = None;
         }
+        self.focus_recency.retain(|pane| *pane != id);
         true
     }
 
@@ -340,17 +356,27 @@ impl TileLayout {
             root,
             focus,
             prev_focus: None,
+            focus_recency: Vec::new(),
         }
     }
 }
 
 // --- Directional pane navigation ---
 
-/// Find the nearest pane in the given direction from `focused`.
+/// Find the pane to move to in the given direction from `focused`.
+///
+/// `recency` lists panes most recently focused first (see
+/// [`TileLayout::focus_recency`]). Among neighbors that are equally near in the
+/// requested direction, the most recently focused one wins, so leaving a column
+/// and coming back returns to the pane the user was actually on instead of
+/// always snapping to the geometric best match. Geometry decides everything
+/// else, including when no candidate has been focused before; pass an empty
+/// slice for a purely geometric lookup.
 pub fn find_in_direction(
     focused: &PaneInfo,
     direction: NavDirection,
     panes: &[PaneInfo],
+    recency: &[PaneId],
 ) -> Option<PaneId> {
     let fr = focused.rect;
 
@@ -399,7 +425,17 @@ pub fn find_in_direction(
                     range_center_distance(r.x, r.width, fr.x, fr.width)
                 }
             };
-            (edge_distance, Reverse(overlap), center_distance, *index)
+            let recency_rank = recency
+                .iter()
+                .position(|id| *id == p.id)
+                .unwrap_or(usize::MAX);
+            (
+                edge_distance,
+                recency_rank,
+                Reverse(overlap),
+                center_distance,
+                *index,
+            )
         })
         .map(|(_, p)| p.id)
 }
@@ -1020,9 +1056,110 @@ mod tests {
         let panes = vec![focused.clone(), small_overlap_first, larger_overlap_second];
 
         assert_eq!(
-            find_in_direction(&focused, NavDirection::Left, &panes),
+            find_in_direction(&focused, NavDirection::Left, &panes, &[]),
             Some(pane(3))
         );
+    }
+
+    /// Left pane beside a right column split into a top and a bottom pane.
+    fn column_layout() -> TileLayout {
+        TileLayout::from_saved(
+            Node::Split {
+                direction: Direction::Horizontal,
+                ratio: 0.5,
+                first: Box::new(Node::Pane(pane(1))),
+                second: Box::new(Node::Split {
+                    direction: Direction::Vertical,
+                    ratio: 0.5,
+                    first: Box::new(Node::Pane(pane(2))),
+                    second: Box::new(Node::Pane(pane(3))),
+                }),
+            },
+            pane(1),
+        )
+    }
+
+    /// Move focus the way the app does: geometry from the layout, ordering from
+    /// the layout's focus recency.
+    fn navigate(layout: &mut TileLayout, direction: NavDirection) -> Option<PaneId> {
+        let area = Rect::new(0, 0, 100, 40);
+        let panes = layout.panes(area);
+        let focused = panes
+            .iter()
+            .find(|info| info.is_focused)
+            .expect("a pane is focused");
+        let target = find_in_direction(focused, direction, &panes, layout.focus_recency())?;
+        layout.focus_pane(target);
+        Some(target)
+    }
+
+    #[test]
+    fn navigating_back_into_a_column_returns_to_the_pane_last_used_there() {
+        let mut layout = column_layout();
+        layout.focus_pane(pane(3));
+
+        assert_eq!(navigate(&mut layout, NavDirection::Left), Some(pane(1)));
+        assert_eq!(navigate(&mut layout, NavDirection::Right), Some(pane(3)));
+    }
+
+    #[test]
+    fn navigating_into_a_column_without_history_uses_geometry() {
+        let mut layout = column_layout();
+
+        assert_eq!(navigate(&mut layout, NavDirection::Right), Some(pane(2)));
+    }
+
+    #[test]
+    fn navigating_back_into_a_column_follows_the_newest_visit() {
+        let mut layout = column_layout();
+        layout.focus_pane(pane(3));
+        layout.focus_pane(pane(2));
+
+        assert_eq!(navigate(&mut layout, NavDirection::Left), Some(pane(1)));
+        assert_eq!(navigate(&mut layout, NavDirection::Right), Some(pane(2)));
+    }
+
+    #[test]
+    fn closing_a_remembered_pane_drops_it_from_directional_memory() {
+        let mut layout = column_layout();
+        layout.focus_pane(pane(3));
+        layout.focus_pane(pane(1));
+        assert!(layout.close_pane(pane(3)));
+
+        assert_eq!(navigate(&mut layout, NavDirection::Right), Some(pane(2)));
+    }
+
+    #[test]
+    fn recency_never_reaches_past_the_nearest_neighbor() {
+        // Two stacked columns to the right of the focused pane. The far column
+        // is the most recently focused, but the near one still wins.
+        let mut layout = TileLayout::from_saved(
+            Node::Split {
+                direction: Direction::Horizontal,
+                ratio: 0.34,
+                first: Box::new(Node::Pane(pane(1))),
+                second: Box::new(Node::Split {
+                    direction: Direction::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(Node::Pane(pane(2))),
+                    second: Box::new(Node::Pane(pane(3))),
+                }),
+            },
+            pane(3),
+        );
+        layout.focus_pane(pane(1));
+
+        assert_eq!(navigate(&mut layout, NavDirection::Right), Some(pane(2)));
+    }
+
+    #[test]
+    fn focus_recency_orders_panes_most_recent_first() {
+        let mut layout = sample_layout();
+        layout.focus_pane(pane(3));
+        layout.focus_pane(pane(4));
+        layout.focus_pane(pane(1));
+
+        assert_eq!(layout.focus_recency(), [pane(4), pane(3), pane(2)]);
     }
 
     #[test]
