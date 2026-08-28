@@ -1789,9 +1789,10 @@ impl AppState {
         } else {
             self.view.pane_infos.clone()
         };
+        let recency = tab.layout.focus_recency().to_vec();
 
         if let Some(focused) = panes.iter().find(|p| p.is_focused) {
-            if let Some(target) = find_in_direction(focused, direction, &panes) {
+            if let Some(target) = find_in_direction(focused, direction, &panes, &recency) {
                 self.focus_pane_in_workspace(ws_idx, target);
             }
         }
@@ -1810,11 +1811,12 @@ impl AppState {
         } else {
             self.view.pane_infos.clone()
         };
+        let recency = tab.layout.focus_recency().to_vec();
 
         let Some(focused) = panes.iter().find(|p| p.is_focused) else {
             return false;
         };
-        let Some(target) = find_in_direction(focused, direction, &panes) else {
+        let Some(target) = find_in_direction(focused, direction, &panes, &recency) else {
             return false;
         };
         let source = focused.id;
@@ -5845,6 +5847,29 @@ mod tests {
         assert_eq!(state.view.pane_infos.len(), 1);
         assert_eq!(state.view.pane_infos[0].id, right);
         assert!(state.view.pane_infos[0].inner_rect.x > state.view.pane_infos[0].rect.x);
+    }
+
+    #[test]
+    fn navigate_pane_returns_to_the_pane_last_used_in_a_column() {
+        let mut state = app_with_workspaces(&["test"]);
+        let left = state.workspaces[0].tabs[0].root_pane;
+        let top_right = state.workspaces[0].test_split(Direction::Horizontal);
+        let bottom_right = state.workspaces[0].test_split(Direction::Vertical);
+        assert_eq!(
+            state.workspaces[0].focused_pane_id(),
+            Some(bottom_right),
+            "the newest split takes focus"
+        );
+        crate::ui::compute_view(&mut state, ratatui::layout::Rect::new(0, 0, 100, 20));
+
+        state.navigate_pane(NavDirection::Left);
+        crate::ui::compute_view(&mut state, ratatui::layout::Rect::new(0, 0, 100, 20));
+        assert_eq!(state.workspaces[0].focused_pane_id(), Some(left));
+
+        state.navigate_pane(NavDirection::Right);
+
+        assert_eq!(state.workspaces[0].focused_pane_id(), Some(bottom_right));
+        assert_ne!(state.workspaces[0].focused_pane_id(), Some(top_right));
     }
 
     #[test]

@@ -1698,7 +1698,7 @@ impl App {
         let tab = self.state.workspaces.get(ws_idx)?.tabs.get(tab_idx)?;
         let panes = tab.layout.panes(self.state.view.terminal_area);
         let source = panes.iter().find(|pane| pane.id == source_pane_id)?;
-        find_in_direction(source, direction.into(), &panes)
+        find_in_direction(source, direction.into(), &panes, tab.layout.focus_recency())
     }
 
     pub(super) fn pane_layout_snapshot(
